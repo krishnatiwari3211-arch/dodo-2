@@ -381,7 +381,7 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     await asyncio.sleep(0.3)
 
 # ────────────────────────────────────────────────
-# CARD METHOD + FIELDS
+# CARD METHOD + FIELDS (FINAL HARDENED)
 # ────────────────────────────────────────────────
 async def ensure_card_method_selected(page: Page) -> bool:
     quick = [
@@ -391,9 +391,9 @@ async def ensure_card_method_selected(page: Page) -> bool:
         'input[placeholder*="Card number" i]',
         'input[name*="cardnumber" i]',
     ]
-    if await find_first_visible(page, quick, 500):
+    if await find_first_visible(page, quick, 600):
         return True
-    _, loc = await find_first_visible_any_frame(page, quick, 500)
+    _, loc = await find_first_visible_any_frame(page, quick, 600)
     if loc:
         return True
 
@@ -407,42 +407,78 @@ async def ensure_card_method_selected(page: Page) -> bool:
         'div[class*="rounded"]:has-text("Card")',
         'div[class*="border"]:has-text("Card")',
         'label:has-text("Card")',
+        'text=/^Card$/',
     ]
     for sel in strategies:
         try:
             locs = page.locator(sel)
             cnt = await locs.count()
-            for i in range(min(cnt, 4)):
+            for i in range(min(cnt, 5)):
                 loc = locs.nth(i)
-                if await loc.is_visible(timeout=700):
+                if await loc.is_visible(timeout=800):
                     box = await loc.bounding_box()
-                    if box and box["width"] > 50:
+                    if box and box["width"] > 40:
                         await loc.click(force=True)
                         log.info(f"Clicked Card tile → {sel}")
-                        await asyncio.sleep(2.0)
+                        await asyncio.sleep(2.3)
                         return True
         except Exception:
             continue
 
+    # Geometric fallback
     try:
         cash = page.locator('text="Cash App"').first
-        if await cash.is_visible(timeout=900):
+        if await cash.is_visible(timeout=1000):
             box = await cash.bounding_box()
             if box:
-                await page.mouse.click(box["x"] - 140, box["y"] + box["height"]/2)
+                await page.mouse.click(box["x"] - 150, box["y"] + box["height"]/2)
                 log.info("Clicked left of Cash App (Card fallback)")
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(2.2)
                 return True
+    except Exception:
+        pass
+
+    # Another fallback: click near "Card information"
+    try:
+        info = page.locator('text="Card information"').first
+        if await info.is_visible(timeout=800):
+            return True
     except Exception:
         pass
 
     return False
 
+async def dump_visible_inputs(page: Page):
+    """Debug helper – log all visible inputs when card field is missing"""
+    log.info("=== DEBUG: Visible inputs dump ===")
+    try:
+        for idx, frame in enumerate(page.frames):
+            inputs = frame.locator("input")
+            count = await inputs.count()
+            for i in range(min(count, 25)):
+                inp = inputs.nth(i)
+                try:
+                    if not await inp.is_visible(timeout=150):
+                        continue
+                    ph = await inp.get_attribute("placeholder") or ""
+                    nm = await inp.get_attribute("name") or ""
+                    ac = await inp.get_attribute("autocomplete") or ""
+                    tp = await inp.get_attribute("type") or ""
+                    ml = await inp.get_attribute("maxlength") or ""
+                    log.info(f"  frame[{idx}] input: type={tp} | name={nm} | placeholder={ph} | autocomplete={ac} | maxlength={ml}")
+                except Exception:
+                    continue
+    except Exception as e:
+        log.warning(f"Dump failed: {e}")
+    log.info("=== END DUMP ===")
+
 async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: str) -> bool:
     log.info("Filling Card fields...")
 
+    # Wait a bit for payment section to settle
+    await asyncio.sleep(1.5)
     await ensure_card_method_selected(page)
-    await asyncio.sleep(1.0)
+    await asyncio.sleep(1.5)
 
     card_sels = [
         'input[autocomplete="cc-number"]',
@@ -461,36 +497,46 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
         'input[id*="cardNumber" i]',
         'input[id*="card-number" i]',
         '#cardNumber',
+        'input[data-testid*="cardNumber" i]',
+        'input[data-testid*="card-number" i]',
     ]
 
     card_ok = False
-    for attempt in range(1, 10):
-        if attempt in (2, 4, 6, 8):
+    for attempt in range(1, 11):
+        if attempt in (2, 4, 6, 8, 10):
             await ensure_card_method_selected(page)
-            await asyncio.sleep(1.1)
+            await asyncio.sleep(1.3)
 
-        card_ok = await fill_any_frame_human(page, card_sels, card, timeout=3800)
+        # Normal selectors
+        card_ok = await fill_any_frame_human(page, card_sels, card, timeout=4000)
         if card_ok:
             log.info(f"Card number filled on attempt {attempt}")
             break
 
+        # Deep scan every frame
         try:
             for frame in page.frames:
                 inputs = frame.locator("input")
                 count = await inputs.count()
-                for i in range(min(count, 20)):
+                for i in range(min(count, 30)):
                     inp = inputs.nth(i)
                     try:
-                        if not await inp.is_visible(timeout=200):
+                        if not await inp.is_visible(timeout=180):
                             continue
                         ph = (await inp.get_attribute("placeholder") or "").lower()
                         nm = (await inp.get_attribute("name") or "").lower()
                         ac = (await inp.get_attribute("autocomplete") or "").lower()
                         ml = await inp.get_attribute("maxlength") or ""
+                        tp = (await inp.get_attribute("type") or "").lower()
 
-                        if ("card" in ph or "number" in ph or "1234" in ph or "••••" in ph or
+                        is_card = (
+                            "card" in ph or "number" in ph or "1234" in ph or "••••" in ph or
                             "card" in nm or "number" in nm or
-                            "cc-number" in ac or ml in ("16", "19", "23")):
+                            "cc-number" in ac or
+                            ml in ("16", "19", "23") or
+                            (tp in ("tel", "text", "number") and ml in ("16", "19"))
+                        )
+                        if is_card:
                             await human_type(inp, card)
                             log.info(f"Card filled via deep scan (attempt {attempt})")
                             card_ok = True
@@ -505,12 +551,15 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
         if card_ok:
             break
 
-        log.info(f"Card field not ready, retry {attempt}/9...")
-        await asyncio.sleep(1.4)
+        log.info(f"Card field not ready, retry {attempt}/10...")
+        await asyncio.sleep(1.5)
 
     if not card_ok:
+        # Final diagnostic dump so we can see what is actually on the page
+        await dump_visible_inputs(page)
         return False
 
+    # Expiry
     exp_value = f"{month}/{year[-2:]}"
     await fill_any_frame_human(page, [
         'input[autocomplete="cc-exp"]',
@@ -523,6 +572,7 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
         'input[id*="cardExpiry" i]',
     ], exp_value, timeout=3000)
 
+    # CVC
     await fill_any_frame_human(page, [
         'input[autocomplete="cc-csc"]',
         'input[data-elements-stable-field-name="cardCvc"]',
@@ -630,6 +680,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                         pass
                     await asyncio.sleep(1.2)
 
+            # Fill card
             card_filled = await fill_card_fields(page, card, month, year, cvv)
             if not card_filled:
                 result["error"] = "Card field not found after all retries"
@@ -641,6 +692,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
 
             log.info("Card details filled successfully")
 
+            # Submit
             log.info("Submitting Payment...")
             original_url = page.url
             submit_sels = [
@@ -668,7 +720,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
             final_status = "UNKNOWN"
             final_snippet = "No clear success/decline detected"
 
-            for i in range(16):
+            for i in range(16):  # ~24 seconds
                 await asyncio.sleep(1.5)
                 current_url = page.url
                 body_text = ""
@@ -678,6 +730,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                     pass
                 body_lower = body_text.lower()
 
+                # 3DS
                 if any(w in body_lower for w in [
                     "3ds", "3-d secure", "3d secure", "verify your", "authentication required",
                     "complete authentication", "challenge", "otp", "one-time password",
@@ -687,6 +740,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                     final_snippet = "3DS / authentication required"
                     break
 
+                # SUCCESS
                 if any(w in body_lower for w in [
                     "thank you", "payment successful", "payment complete", "order confirmed",
                     "payment received", "successfully paid", "transaction successful",
@@ -697,6 +751,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                     final_snippet = "Payment successful"
                     break
 
+                # DECLINED
                 if await has_visible_error(page) or any(w in body_lower for w in [
                     "declined", "do not honor", "insufficient funds", "invalid card",
                     "card was declined", "payment failed", "transaction failed",
@@ -707,6 +762,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                     final_snippet = "Card declined or error"
                     break
 
+                # URL based
                 if current_url != original_url:
                     low_url = current_url.lower()
                     if any(x in low_url for x in ["success", "thank", "complete", "confirm", "receipt"]):
@@ -718,6 +774,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                         final_snippet = "Redirected after payment"
                         break
 
+                # Pay button disappeared
                 try:
                     pay_visible = await page.locator('button:has-text("Pay now"), button:has-text("Pay Now"), button:has-text("Pay")').first.is_visible(timeout=400)
                 except Exception:
