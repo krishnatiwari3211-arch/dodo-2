@@ -381,7 +381,7 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     await asyncio.sleep(0.3)
 
 # ────────────────────────────────────────────────
-# CARD METHOD + FIELDS (FINAL HARDENED)
+# CARD METHOD + FIELDS
 # ────────────────────────────────────────────────
 async def ensure_card_method_selected(page: Page) -> bool:
     quick = [
@@ -399,7 +399,6 @@ async def ensure_card_method_selected(page: Page) -> bool:
 
     log.info("Card fields not visible → selecting Card method...")
 
-    # Multiple strategies to click the Card tile
     strategies = [
         'button:has-text("Card")',
         '[role="button"]:has-text("Card")',
@@ -425,7 +424,6 @@ async def ensure_card_method_selected(page: Page) -> bool:
         except Exception:
             continue
 
-    # Geometric fallback: click left of "Cash App"
     try:
         cash = page.locator('text="Cash App"').first
         if await cash.is_visible(timeout=900):
@@ -471,13 +469,11 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
             await ensure_card_method_selected(page)
             await asyncio.sleep(1.1)
 
-        # Normal attempt
         card_ok = await fill_any_frame_human(page, card_sels, card, timeout=3800)
         if card_ok:
             log.info(f"Card number filled on attempt {attempt}")
             break
 
-        # Ultra aggressive: scan every visible input in every frame
         try:
             for frame in page.frames:
                 inputs = frame.locator("input")
@@ -515,7 +511,6 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
     if not card_ok:
         return False
 
-    # Expiry
     exp_value = f"{month}/{year[-2:]}"
     await fill_any_frame_human(page, [
         'input[autocomplete="cc-exp"]',
@@ -528,7 +523,6 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
         'input[id*="cardExpiry" i]',
     ], exp_value, timeout=3000)
 
-    # CVC
     await fill_any_frame_human(page, [
         'input[autocomplete="cc-csc"]',
         'input[data-elements-stable-field-name="cardCvc"]',
@@ -636,7 +630,6 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                         pass
                     await asyncio.sleep(1.2)
 
-            # Fill card
             card_filled = await fill_card_fields(page, card, month, year, cvv)
             if not card_filled:
                 result["error"] = "Card field not found after all retries"
@@ -648,7 +641,6 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
 
             log.info("Card details filled successfully")
 
-            # Submit
             log.info("Submitting Payment...")
             original_url = page.url
             submit_sels = [
@@ -671,12 +663,12 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
             else:
                 log.warning("No Pay button found")
 
-            # Result polling
+            # ── Strong Result Detection ──
             log.info("Waiting for payment result...")
             final_status = "UNKNOWN"
             final_snippet = "No clear success/decline detected"
 
-            for i in range(12):
+            for i in range(16):
                 await asyncio.sleep(1.5)
                 current_url = page.url
                 body_text = ""
@@ -686,25 +678,60 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                     pass
                 body_lower = body_text.lower()
 
-                if any(w in body_lower for w in ["3ds", "3-d secure", "verify your", "authentication", "challenge", "otp", "one-time password"]):
+                if any(w in body_lower for w in [
+                    "3ds", "3-d secure", "3d secure", "verify your", "authentication required",
+                    "complete authentication", "challenge", "otp", "one-time password",
+                    "secure code", "bank verification", "confirm this payment"
+                ]):
                     final_status = "3DS"
                     final_snippet = "3DS / authentication required"
                     break
 
-                if any(w in body_lower for w in ["thank you", "payment successful", "payment complete", "order confirmed", "payment received", "successfully paid", "transaction successful"]):
+                if any(w in body_lower for w in [
+                    "thank you", "payment successful", "payment complete", "order confirmed",
+                    "payment received", "successfully paid", "transaction successful",
+                    "payment has been processed", "your payment was successful",
+                    "payment approved", "order placed", "receipt", "confirmation"
+                ]):
                     final_status = "SUCCESS"
                     final_snippet = "Payment successful"
                     break
 
-                if await has_visible_error(page) or any(w in body_lower for w in ["declined", "do not honor", "insufficient", "invalid card", "payment failed", "try another card"]):
+                if await has_visible_error(page) or any(w in body_lower for w in [
+                    "declined", "do not honor", "insufficient funds", "invalid card",
+                    "card was declined", "payment failed", "transaction failed",
+                    "unable to process", "try another card", "card not supported",
+                    "expired card", "incorrect cvc", "invalid cvv", "error processing payment"
+                ]):
                     final_status = "DECLINED"
                     final_snippet = "Card declined or error"
                     break
 
-                if current_url != original_url and not any(x in current_url.lower() for x in ["checkout", "session"]):
-                    final_status = "SUCCESS"
-                    final_snippet = "Redirected after payment"
-                    break
+                if current_url != original_url:
+                    low_url = current_url.lower()
+                    if any(x in low_url for x in ["success", "thank", "complete", "confirm", "receipt"]):
+                        final_status = "SUCCESS"
+                        final_snippet = "Success URL detected"
+                        break
+                    if not any(x in low_url for x in ["checkout", "session", "payment", "pay"]):
+                        final_status = "SUCCESS"
+                        final_snippet = "Redirected after payment"
+                        break
+
+                try:
+                    pay_visible = await page.locator('button:has-text("Pay now"), button:has-text("Pay Now"), button:has-text("Pay")').first.is_visible(timeout=400)
+                except Exception:
+                    pay_visible = False
+
+                if not pay_visible and i >= 5:
+                    if not await has_visible_error(page) and not any(w in body_lower for w in ["processing", "please wait"]):
+                        final_status = "SUCCESS"
+                        final_snippet = "Pay button gone (likely success)"
+                        break
+
+                if i in (4, 8, 12) and final_status == "UNKNOWN":
+                    snippet = body_text[:140].replace("\n", " ").strip()
+                    log.info(f"Still waiting... body: {snippet}")
 
             result["status"] = final_status
             result["snippet"] = final_snippet
