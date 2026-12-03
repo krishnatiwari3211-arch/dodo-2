@@ -354,65 +354,75 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
 
     # Country
     await set_country(page, identity.get("country", "US"))
-    await asyncio.sleep(0.4)
-
-    # Address Line (exact from dump: name=addressLine)
-    await fill_any_frame_human(page, [
-        'input[name="addressLine"]',
-        'input[autocomplete="address-line1"]',
-        'input[placeholder="Address Line"]',
-        'input[placeholder*="Address Line" i]',
-        'input[placeholder*="Address" i]',
-        'input[name*="address" i]:not([name*="email"])',
-    ], identity["street"], timeout=3000)
-
-    await close_overlays(page)
-    await asyncio.sleep(0.3)
-
-    # City
-    await fill_any_frame_human(page, [
-        'input[name="city"]',
-        'input[autocomplete="address-level2"]',
-        'input[placeholder="City"]',
-        'input[placeholder*="City" i]',
-        'input[name*="city" i]',
-    ], identity["city"], timeout=2000)
-
-    # State
-    await fill_any_frame_human(page, [
-        'input[name="state"]',
-        'input[autocomplete="address-level1"]',
-        'input[placeholder="State"]',
-        'input[placeholder*="State" i]',
-        'select[name*="state" i]',
-        'input[name*="state" i]',
-    ], identity["state"], timeout=2000)
-
-    # Zip
-    await fill_any_frame_human(page, [
-        'input[name="zipCode"]',
-        'input[autocomplete="postal-code"]',
-        'input[placeholder="Zip Code"]',
-        'input[placeholder*="Zip" i]',
-        'input[placeholder*="postal" i]',
-        'input[name*="zip" i]',
-        'input[name*="postal" i]',
-    ], identity["postal"], timeout=2000)
-
-    await close_overlays(page)
     await asyncio.sleep(0.5)
 
-    # Safety re-fill if address still empty
-    try:
-        addr = page.locator('input[name="addressLine"], input[placeholder="Address Line"]').first
-        if await addr.is_visible(timeout=800):
-            val = await addr.input_value()
-            if not val or len(val.strip()) < 5:
-                await human_type(addr, identity["street"])
-                log.info("Re-filled Address Line")
-                await close_overlays(page)
-    except Exception:
-        pass
+    async def force_fill(selectors, value, label):
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).first
+                if await loc.is_visible(timeout=1500):
+                    await loc.click(force=True)
+                    await loc.fill("")
+                    await loc.fill(str(value))
+                    await asyncio.sleep(0.15)
+                    await loc.press("Control+A")
+                    await loc.type(str(value), delay=25)
+                    val = await loc.input_value()
+                    if val and len(val.strip()) >= 2:
+                        log.info(f"{label} filled → {val[:40]}")
+                        return True
+            except Exception:
+                continue
+        log.warning(f"{label} FAILED")
+        return False
+
+    await force_fill([
+        'input[name="addressLine"]',
+        'input[placeholder="Address Line"]',
+        'input[autocomplete="address-line1"]',
+        'input[placeholder*="Address" i]',
+    ], identity["street"], "AddressLine")
+
+    await close_overlays(page)
+    await asyncio.sleep(0.4)
+
+    await force_fill([
+        'input[name="city"]',
+        'input[placeholder="City"]',
+        'input[autocomplete="address-level2"]',
+    ], identity["city"], "City")
+
+    await force_fill([
+        'input[name="state"]',
+        'input[placeholder="State"]',
+        'input[autocomplete="address-level1"]',
+    ], identity["state"], "State")
+
+    await force_fill([
+        'input[name="zipCode"]',
+        'input[placeholder="Zip Code"]',
+        'input[autocomplete="postal-code"]',
+    ], identity["postal"], "Zip")
+
+    await close_overlays(page)
+    await asyncio.sleep(0.6)
+
+    # Final force re-check
+    for sel, val, name in [
+        ('input[name="addressLine"]', identity["street"], "Address"),
+        ('input[name="city"]', identity["city"], "City"),
+        ('input[name="zipCode"]', identity["postal"], "Zip"),
+        ('input[name="state"]', identity["state"], "State"),
+    ]:
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible(timeout=500):
+                current = await loc.input_value()
+                if not current or len(current.strip()) < 2:
+                    await loc.fill(val)
+                    log.info(f"Re-forced {name} = {val}")
+        except Exception:
+            pass
 
 # ────────────────────────────────────────────────
 # CARD METHOD + FIELDS (FINAL HARDENED)
