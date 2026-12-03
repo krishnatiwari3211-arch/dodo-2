@@ -23,7 +23,7 @@ from telebot.types import Message
 # ────────────────────────────────────────────────
 # CONFIG
 # ────────────────────────────────────────────────
-BOT_TOKEN = "9113937229:AAHd5T5kyURydTUGcdDYJv78IX0QXCOrsl4"
+BOT_TOKEN = "9113937229:AAFPW_AzD6WTp_zFtv9CJ3Lo-7MLvBVIdMA"
 PROXY_DB = "proxy_pool.json"
 
 apihelper.SESSION_TIME_TO_LIVE = 5 * 60
