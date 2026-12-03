@@ -202,6 +202,7 @@ async def find_first_visible(page: Page, selectors: list, timeout: int = 1500) -
     return None
 
 async def find_first_visible_any_frame(page: Page, selectors: list, timeout: int = 1500) -> Tuple[Optional[Any], Optional[Locator]]:
+    # Prefer main frame first, then child frames
     frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
     for frame in frames:
         for sel in selectors:
@@ -273,6 +274,7 @@ async def set_country(page: Page, code: str) -> bool:
                 return True
     except Exception:
         pass
+    # Fallback for button-style country pickers
     try:
         await loc.click()
         await asyncio.sleep(0.4)
@@ -309,12 +311,14 @@ async def has_visible_error(page: Page) -> bool:
 async def close_overlays(page: Page):
     """Kill Google Places / Radix popper / any floating dropdown that blocks clicks."""
     try:
+        # Multiple Escapes
         for _ in range(3):
             await page.keyboard.press("Escape")
             await asyncio.sleep(0.15)
     except Exception:
         pass
 
+    # Click outside (on the total or left panel)
     for sel in [
         'text="Total"',
         'text="Subtotal"',
@@ -330,6 +334,7 @@ async def close_overlays(page: Page):
         except Exception:
             continue
 
+    # Sometimes there is an "Enter manually" or "Use this address" link
     for sel in [
         'button:has-text("Enter manually")',
         'button:has-text("Enter address manually")',
@@ -351,6 +356,10 @@ async def close_overlays(page: Page):
 # MODE DETECTION
 # ────────────────────────────────────────────────
 async def detect_mode(page: Page) -> str:
+    """
+    Returns one of: two_step | classic | elements
+    """
+    # Card field already visible → classic or elements
     card_sels = [
         'input[autocomplete="cc-number"]',
         'input[data-elements-stable-field-name="cardNumber"]',
@@ -372,6 +381,8 @@ async def detect_mode(page: Page) -> str:
     cont_loc = await find_first_visible(page, continue_sels, 1000)
 
     if card_loc and not cont_loc:
+        # Card already there and no Continue → classic / elements
+        # Check if it's inside an iframe (elements style)
         for frame in page.frames:
             if frame != page.main_frame:
                 try:
@@ -384,6 +395,7 @@ async def detect_mode(page: Page) -> str:
     if cont_loc:
         return "two_step"
 
+    # Payment method tiles present?
     method_sels = [
         'button:has-text("Card")',
         '[role="button"]:has-text("Card")',
@@ -392,16 +404,17 @@ async def detect_mode(page: Page) -> str:
     ]
     method_loc = await find_first_visible(page, method_sels, 800)
     if method_loc:
-        return "two_step"
+        return "two_step"  # already on payment step
 
     return "classic"
 
 # ────────────────────────────────────────────────
-# FILL CONTACT + ADDRESS
+# FILL CONTACT + ADDRESS (shared by all modes)
 # ────────────────────────────────────────────────
 async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     log.info("Filling Contact + Address...")
 
+    # Name
     name_sels = [
         'input[autocomplete="name"]',
         'input[name*="name" i]:not([name*="card"])',
@@ -411,6 +424,7 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ]
     await fill_any_frame_human(page, name_sels, identity["full_name"], timeout=3000)
 
+    # Email
     email_sels = [
         'input[type="email"]',
         'input[autocomplete="email"]',
@@ -419,6 +433,7 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ]
     await fill_any_frame_human(page, email_sels, identity["email"], timeout=3000)
 
+    # Phone (optional)
     phone_sels = [
         'input[type="tel"]',
         'input[autocomplete="tel"]',
@@ -427,9 +442,11 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ]
     await fill_any_frame_human(page, phone_sels, identity.get("phone", ""), timeout=1500)
 
+    # Country
     await set_country(page, identity.get("country", "US"))
     await asyncio.sleep(0.4)
 
+    # Street / Address line 1
     street_sels = [
         'input[autocomplete="address-line1"]',
         'input[name*="address" i]:not([name*="email"]):not([name*="line2"])',
@@ -441,8 +458,10 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     await fill_any_frame_human(page, street_sels, identity["street"], timeout=3000)
     await asyncio.sleep(0.3)
 
+    # Immediately kill any Google Places / Radix dropdown
     await close_overlays(page)
 
+    # City
     city_sels = [
         'input[autocomplete="address-level2"]',
         'input[name*="city" i]',
@@ -451,6 +470,7 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ]
     await fill_any_frame_human(page, city_sels, identity["city"], timeout=2000)
 
+    # State / Region
     state_sels = [
         'input[autocomplete="address-level1"]',
         'select[name*="state" i]',
@@ -461,6 +481,7 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ]
     await fill_any_frame_human(page, state_sels, identity["state"], timeout=2000)
 
+    # Postal / Zip
     postal_sels = [
         'input[autocomplete="postal-code"]',
         'input[name*="zip" i]',
@@ -472,13 +493,18 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ]
     await fill_any_frame_human(page, postal_sels, identity["postal"], timeout=2500)
 
+    # One more overlay close after postal (sometimes triggers again)
     await close_overlays(page)
     await asyncio.sleep(0.4)
 
 # ────────────────────────────────────────────────
-# ENSURE CARD METHOD IS SELECTED
+# ENSURE CARD METHOD IS SELECTED (critical for new UI)
 # ────────────────────────────────────────────────
 async def ensure_card_method_selected(page: Page) -> bool:
+    """
+    On the payment step, click the "Card" tile if card fields are not yet visible.
+    """
+    # First check if card number field is already there
     card_sels = [
         'input[autocomplete="cc-number"]',
         'input[data-elements-stable-field-name="cardNumber"]',
@@ -495,6 +521,7 @@ async def ensure_card_method_selected(page: Page) -> bool:
 
     log.info("Card fields not visible yet → selecting Card payment method...")
 
+    # Click the Card tile / button
     card_method_sels = [
         'button:has-text("Card")',
         '[role="button"]:has-text("Card")',
@@ -515,6 +542,7 @@ async def ensure_card_method_selected(page: Page) -> bool:
         except Exception:
             continue
 
+    # Sometimes it's already expanded under "Card information"
     try:
         if await page.locator('text="Card information"').first.is_visible(timeout=800):
             return True
@@ -524,11 +552,12 @@ async def ensure_card_method_selected(page: Page) -> bool:
     return False
 
 # ────────────────────────────────────────────────
-# FILL CARD FIELDS
+# FILL CARD FIELDS (with heavy retries + frame search)
 # ────────────────────────────────────────────────
 async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: str) -> bool:
     log.info("Filling Card fields...")
 
+    # Make sure Card method is selected
     await ensure_card_method_selected(page)
     await asyncio.sleep(1.0)
 
@@ -549,6 +578,7 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
 
     card_ok = False
     for attempt in range(1, 9):
+        # Re-ensure method every few tries
         if attempt in (3, 5, 7):
             await ensure_card_method_selected(page)
             await asyncio.sleep(0.8)
@@ -563,6 +593,7 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
     if not card_ok:
         return False
 
+    # Expiry
     exp_sels = [
         'input[autocomplete="cc-exp"]',
         'input[data-elements-stable-field-name="cardExpiry"]',
@@ -576,9 +607,11 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
     exp_value = f"{month}/{year[-2:]}"
     exp_ok = await fill_any_frame_human(page, exp_sels, exp_value, timeout=3500)
     if not exp_ok:
+        # Separate month / year selects or inputs
         await fill_any_frame_human(page, ['select[name*="month" i]', 'input[name*="month" i]', 'select[id*="month" i]'], month, timeout=2000)
         await fill_any_frame_human(page, ['select[name*="year" i]', 'input[name*="year" i]', 'select[id*="year" i]'], year, timeout=2000)
 
+    # CVC / CVV
     cvv_sels = [
         'input[autocomplete="cc-csc"]',
         'input[data-elements-stable-field-name="cardCvc"]',
@@ -648,18 +681,22 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
             await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(3.5)
 
+            # Identity
             identity = generate_identity("US")
             if forced_email:
                 identity["email"] = forced_email
             result["identity"] = identity
             log.info("Identity generated.")
 
+            # Detect mode
             mode = await detect_mode(page)
             result["mode"] = mode
             log.info(f"Detected mode: {mode}")
 
+            # ── Fill contact + address (needed in almost every flow) ──
             await fill_contact_and_address(page, identity)
 
+            # ── Two-step specific: click Continue ──
             if mode == "two_step":
                 log.info("Two-step flow → closing overlays + clicking Continue...")
                 await close_overlays(page)
@@ -677,6 +714,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                     try:
                         loc = page.locator(sel).first
                         if await loc.is_visible(timeout=2000):
+                            # Force click to beat any residual overlay
                             await loc.click(force=True, timeout=8000)
                             log.info(f"Continue clicked with selector: {sel}")
                             clicked = True
@@ -686,6 +724,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                         continue
 
                 if not clicked:
+                    # Last resort: any visible submit on the page
                     try:
                         loc = page.locator('button[type="submit"]').first
                         if await loc.is_visible(timeout=1500):
@@ -696,7 +735,9 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                         pass
 
                 if clicked:
+                    # Wait for payment step to load
                     await asyncio.sleep(3.5)
+                    # Extra wait for network / method tiles
                     try:
                         await page.wait_for_selector(
                             'text="Card", text="Pay now", input[autocomplete="cc-number"], button:has-text("Card")',
@@ -708,6 +749,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                 else:
                     log.warning("Could not find Continue button — proceeding anyway")
 
+            # ── Now fill card (works for classic / elements / after two_step) ──
             card_filled = await fill_card_fields(page, card, month, year, cvv)
             if not card_filled:
                 result["error"] = "Card field not found after all retries"
@@ -716,6 +758,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
 
             log.info("Card details filled successfully")
 
+            # ── Submit ──
             log.info("Submitting Payment...")
             submit_sels = [
                 'button:has-text("Pay now")',
@@ -735,37 +778,96 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
             if submit_loc:
                 try:
                     await submit_loc.click(force=True)
+                    log.info("Pay button clicked")
                 except Exception:
-                    await submit_loc.click()
+                    try:
+                        await submit_loc.click()
+                        log.info("Pay button clicked (fallback)")
+                    except Exception as e:
+                        log.warning(f"Pay click failed: {e}")
             else:
                 log.warning("No submit button found")
 
-            await asyncio.sleep(6.0)
+            # ── Improved Result Detection ──
+            log.info("Waiting for payment result...")
 
-            current_url = page.url
-            body_text = ""
-            try:
-                body_text = await page.inner_text("body")
-            except Exception:
-                pass
-            body_lower = body_text.lower()
+            final_status = "UNKNOWN"
+            final_snippet = "No clear success/decline detected"
 
-            if "3ds" in body_lower or "verify" in body_lower or "authentication" in body_lower or "challenge" in body_lower:
-                result["status"] = "3DS"
-                result["snippet"] = "3DS / authentication required"
-            elif any(w in body_lower for w in ["thank you", "payment successful", "order confirmed", "success", "receipt"]):
-                result["status"] = "SUCCESS"
-                result["snippet"] = "Payment appears successful"
-            elif await has_visible_error(page) or any(w in body_lower for w in ["declined", "do not honor", "insufficient", "invalid card", "failed"]):
-                result["status"] = "DECLINED"
-                result["snippet"] = "Card declined or error shown"
-            else:
-                if current_url != original_url and "checkout" not in current_url and "session" not in current_url:
-                    result["status"] = "SUCCESS"
-                    result["snippet"] = "Redirected after submit"
-                else:
-                    result["status"] = "UNKNOWN"
-                    result["snippet"] = "No clear success/decline detected"
+            # Poll for up to ~18 seconds
+            for i in range(12):
+                await asyncio.sleep(1.5)
+
+                current_url = page.url
+                body_text = ""
+                try:
+                    body_text = await page.inner_text("body")
+                except Exception:
+                    pass
+                body_lower = body_text.lower()
+
+                # 1. 3DS / Authentication
+                if any(w in body_lower for w in [
+                    "3ds", "3-d secure", "verify your", "authentication", "challenge",
+                    "complete authentication", "confirm this payment", "bank verification",
+                    "one-time password", "otp", "secure code"
+                ]):
+                    final_status = "3DS"
+                    final_snippet = "3DS / authentication required"
+                    break
+
+                # 2. Clear Success signals
+                success_keywords = [
+                    "thank you", "payment successful", "payment complete", "order confirmed",
+                    "payment received", "successfully paid", "payment approved",
+                    "your order has been", "receipt", "transaction successful",
+                    "payment has been processed", "success"
+                ]
+                if any(w in body_lower for w in success_keywords):
+                    final_status = "SUCCESS"
+                    final_snippet = "Payment successful"
+                    break
+
+                # 3. Decline / Error signals
+                decline_keywords = [
+                    "declined", "do not honor", "insufficient funds", "invalid card",
+                    "card was declined", "payment failed", "transaction failed",
+                    "unable to process", "card not supported", "expired card",
+                    "incorrect cvc", "invalid cvv", "try another card", "error processing"
+                ]
+                if await has_visible_error(page) or any(w in body_lower for w in decline_keywords):
+                    final_status = "DECLINED"
+                    final_snippet = "Card declined or error shown"
+                    break
+
+                # 4. URL changed away from checkout/session → very likely success
+                if current_url != original_url:
+                    if not any(x in current_url.lower() for x in ["checkout", "session", "payment", "pay"]):
+                        final_status = "SUCCESS"
+                        final_snippet = "Redirected after successful payment"
+                        break
+                    # Still on a payment related page but different URL
+                    if "success" in current_url.lower() or "thank" in current_url.lower() or "complete" in current_url.lower():
+                        final_status = "SUCCESS"
+                        final_snippet = "Success URL detected"
+                        break
+
+                # 5. "Pay now" button disappeared and no error → possible processing/success
+                try:
+                    pay_still_visible = await page.locator('button:has-text("Pay now"), button:has-text("Pay Now")').first.is_visible(timeout=400)
+                except Exception:
+                    pay_still_visible = False
+
+                if not pay_still_visible and i >= 4:
+                    # Button gone after some time → check one more time for errors
+                    if not await has_visible_error(page):
+                        final_status = "SUCCESS"
+                        final_snippet = "Pay button disappeared (likely success)"
+                        break
+
+            result["status"] = final_status
+            result["snippet"] = final_snippet
+            log.info(f"Final status: {final_status} | {final_snippet}")
 
             try:
                 result["screenshot_b64"] = base64.b64encode(await page.screenshot(full_page=True)).decode()
@@ -795,6 +897,10 @@ def format_result(res: Dict[str, Any]) -> str:
     mode = res.get("mode", "?")
     identity = res.get("identity", {})
     email = identity.get("email", "—")
+    card_last = "—"
+    if "card" in res.get("url", ""):  # just safety
+        pass
+    # Prefer showing last4 from the original message context if available, else skip
     err = res.get("error") or res.get("snippet") or ""
     proxy = res.get("proxy", "None")
 
@@ -864,6 +970,7 @@ def handle_message(message: Message):
                     bot.send_message(message.chat.id, text_out)
                 except Exception:
                     pass
+            # Optional: send screenshot if present
             if res.get("screenshot_b64") and res.get("status") in ("ERROR", "DECLINED", "UNKNOWN"):
                 try:
                     import io
