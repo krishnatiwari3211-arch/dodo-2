@@ -1,0 +1,2 @@
+playwright==1.42.0
+pyTelegramBotAPI==4.16.1
