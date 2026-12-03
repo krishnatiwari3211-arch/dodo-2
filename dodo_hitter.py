@@ -364,9 +364,20 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
                     await loc.click(force=True)
                     await loc.fill("")
                     await loc.fill(str(value))
-                    await asyncio.sleep(0.15)
-                    await loc.press("Control+A")
-                    await loc.type(str(value), delay=25)
+                    await asyncio.sleep(0.1)
+
+                    # JS set + React events (critical for this form)
+                    await loc.evaluate("""(el, val) => {
+                        el.focus();
+                        el.value = val;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
+                        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+                        el.dispatchEvent(new Event('blur', { bubbles: true }));
+                    }""", str(value))
+
+                    await asyncio.sleep(0.35)
                     val = await loc.input_value()
                     if val and len(val.strip()) >= 2:
                         log.info(f"{label} filled → {val[:40]}")
@@ -384,30 +395,40 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ], identity["street"], "AddressLine")
 
     await close_overlays(page)
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(1.5)  # important: wait for city/state/zip to appear
 
-    await force_fill([
-        'input[name="city"]',
-        'input[placeholder="City"]',
-        'input[autocomplete="address-level2"]',
-    ], identity["city"], "City")
+    # Retry City / State / Zip up to 3 times
+    for attempt in range(3):
+        city_ok = await force_fill([
+            'input[name="city"]',
+            'input[placeholder="City"]',
+            'input[autocomplete="address-level2"]',
+            'input[placeholder*="City" i]',
+        ], identity["city"], "City")
 
-    await force_fill([
-        'input[name="state"]',
-        'input[placeholder="State"]',
-        'input[autocomplete="address-level1"]',
-    ], identity["state"], "State")
+        state_ok = await force_fill([
+            'input[name="state"]',
+            'input[placeholder="State"]',
+            'input[autocomplete="address-level1"]',
+            'input[placeholder*="State" i]',
+        ], identity["state"], "State")
 
-    await force_fill([
-        'input[name="zipCode"]',
-        'input[placeholder="Zip Code"]',
-        'input[autocomplete="postal-code"]',
-    ], identity["postal"], "Zip")
+        zip_ok = await force_fill([
+            'input[name="zipCode"]',
+            'input[placeholder="Zip Code"]',
+            'input[autocomplete="postal-code"]',
+            'input[placeholder*="Zip" i]',
+        ], identity["postal"], "Zip")
+
+        if city_ok and state_ok and zip_ok:
+            break
+        log.info(f"City/State/Zip not ready, retry {attempt+1}/3")
+        await asyncio.sleep(1.2)
 
     await close_overlays(page)
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(0.5)
 
-    # Final force re-check
+    # Final re-force
     for sel, val, name in [
         ('input[name="addressLine"]', identity["street"], "Address"),
         ('input[name="city"]', identity["city"], "City"),
@@ -416,9 +437,10 @@ async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     ]:
         try:
             loc = page.locator(sel).first
-            if await loc.is_visible(timeout=500):
+            if await loc.is_visible(timeout=600):
                 current = await loc.input_value()
                 if not current or len(current.strip()) < 2:
+                    await loc.click(force=True)
                     await loc.fill(val)
                     log.info(f"Re-forced {name} = {val}")
         except Exception:
