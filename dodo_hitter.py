@@ -391,58 +391,71 @@ async def ensure_card_method_selected(page: Page) -> bool:
         'input[placeholder*="Card number" i]',
         'input[name*="cardnumber" i]',
     ]
-    if await find_first_visible(page, quick, 600):
+    if await find_first_visible(page, quick, 700):
         return True
-    _, loc = await find_first_visible_any_frame(page, quick, 600)
+    _, loc = await find_first_visible_any_frame(page, quick, 700)
     if loc:
         return True
 
     log.info("Card fields not visible → selecting Card method...")
 
-    strategies = [
+    # 1. Radio button style (new layout)
+    radio_strategies = [
+        'label:has-text("Card")',
+        'div:has-text("Card") >> input[type="radio"]',
+        'input[type="radio"][value*="card" i]',
+        '[role="radio"]:has-text("Card")',
+        'text=Card >> xpath=..',
+    ]
+    for sel in radio_strategies:
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible(timeout=900):
+                await loc.click(force=True)
+                log.info(f"Clicked Card radio → {sel}")
+                await asyncio.sleep(2.0)
+                if await find_first_visible(page, quick, 1500):
+                    return True
+        except Exception:
+            continue
+
+    # 2. Big tile / button style
+    tile_strategies = [
         'button:has-text("Card")',
         '[role="button"]:has-text("Card")',
         'div[role="button"]:has-text("Card")',
         'div:has-text("Card"):has(svg)',
         'div[class*="rounded"]:has-text("Card")',
         'div[class*="border"]:has-text("Card")',
-        'label:has-text("Card")',
-        'text=/^Card$/',
     ]
-    for sel in strategies:
+    for sel in tile_strategies:
         try:
             locs = page.locator(sel)
             cnt = await locs.count()
-            for i in range(min(cnt, 5)):
+            for i in range(min(cnt, 4)):
                 loc = locs.nth(i)
-                if await loc.is_visible(timeout=800):
+                if await loc.is_visible(timeout=700):
                     box = await loc.bounding_box()
                     if box and box["width"] > 40:
                         await loc.click(force=True)
                         log.info(f"Clicked Card tile → {sel}")
-                        await asyncio.sleep(2.3)
-                        return True
+                        await asyncio.sleep(2.2)
+                        if await find_first_visible(page, quick, 1500):
+                            return True
         except Exception:
             continue
 
-    # Geometric fallback
+    # 3. Geometric fallback
     try:
         cash = page.locator('text="Cash App"').first
-        if await cash.is_visible(timeout=1000):
+        if await cash.is_visible(timeout=800):
             box = await cash.bounding_box()
             if box:
-                await page.mouse.click(box["x"] - 150, box["y"] + box["height"]/2)
-                log.info("Clicked left of Cash App (Card fallback)")
-                await asyncio.sleep(2.2)
-                return True
-    except Exception:
-        pass
-
-    # Another fallback: click near "Card information"
-    try:
-        info = page.locator('text="Card information"').first
-        if await info.is_visible(timeout=800):
-            return True
+                await page.mouse.click(box["x"] - 120, box["y"] + box["height"]/2)
+                log.info("Clicked near Cash App (Card fallback)")
+                await asyncio.sleep(2.0)
+                if await find_first_visible(page, quick, 1500):
+                    return True
     except Exception:
         pass
 
@@ -545,14 +558,17 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
                         ml = await inp.get_attribute("maxlength") or ""
                         tp = (await inp.get_attribute("type") or "").lower()
 
+                        # STRICT: only real card number fields
                         is_card = (
-                            "card" in ph or "number" in ph or "1234" in ph or "••••" in ph or
-                            "card" in nm or "number" in nm or
                             "cc-number" in ac or
-                            ml in ("16", "19", "23") or
-                            (tp in ("tel", "text", "number") and ml in ("16", "19")) or
-                            is_stripe_like
+                            "cardnumber" in nm or "card-number" in nm or "card_number" in nm or
+                            ("card" in ph and "number" in ph) or
+                            "1234" in ph or "••••" in ph or
+                            (ml in ("16", "19", "23") and tp in ("tel", "text", "number") and "email" not in nm and "email" not in ph)
                         )
+                        # Stripe frames get extra chance only if maxlength looks like card
+                        if is_stripe_like and ml in ("16", "19", "23"):
+                            is_card = True
                         if is_card:
                             await human_type(inp, card)
                             log.info(f"Card filled via deep scan (attempt {attempt}) frame={fname or furl[:40]}")
