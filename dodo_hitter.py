@@ -754,10 +754,17 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
 
             if submit_loc:
                 try:
-                    await submit_loc.click(force=True)
-                    log.info("Pay button clicked")
+                    # Click and wait for possible navigation
+                    async with page.expect_navigation(timeout=15000, wait_until="domcontentloaded"):
+                        await submit_loc.click(force=True)
+                    log.info("Pay button clicked + navigation detected")
                 except Exception:
-                    await submit_loc.click()
+                    try:
+                        await submit_loc.click(force=True)
+                        log.info("Pay button clicked (no navigation)")
+                    except Exception:
+                        await submit_loc.click()
+                        log.info("Pay button clicked (fallback)")
             else:
                 log.warning("No Pay button found")
 
@@ -766,7 +773,7 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
             final_status = "UNKNOWN"
             final_snippet = "No clear success/decline detected"
 
-            for i in range(16):  # ~24 seconds
+            for i in range(18):  # ~27 seconds
                 await asyncio.sleep(1.5)
                 current_url = page.url
                 body_text = ""
@@ -797,15 +804,17 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                     final_snippet = "Payment successful"
                     break
 
-                # DECLINED
+                # DECLINED / FAILED (exact Dodo failure page)
                 if await has_visible_error(page) or any(w in body_lower for w in [
+                    "payment failed", "your card was declined", "card was declined",
+                    "status: failed", "status: × failed", "looks like something went wrong",
                     "declined", "do not honor", "insufficient funds", "invalid card",
-                    "card was declined", "payment failed", "transaction failed",
-                    "unable to process", "try another card", "card not supported",
-                    "expired card", "incorrect cvc", "invalid cvv", "error processing payment"
+                    "transaction failed", "unable to process", "try another card",
+                    "card not supported", "expired card", "incorrect cvc", "invalid cvv",
+                    "error processing payment", "please contact your bank"
                 ]):
                     final_status = "DECLINED"
-                    final_snippet = "Card declined or error"
+                    final_snippet = "Card declined / Payment Failed"
                     break
 
                 # URL based
