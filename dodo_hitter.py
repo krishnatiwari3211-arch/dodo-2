@@ -324,61 +324,95 @@ async def detect_mode(page: Page) -> str:
 async def fill_contact_and_address(page: Page, identity: Dict[str, str]):
     log.info("Filling Contact + Address...")
 
+    # Full Name (exact name from dump)
     await fill_any_frame_human(page, [
+        'input[name="fullName"]',
         'input[autocomplete="name"]',
         'input[name*="name" i]:not([name*="card"])',
         'input[placeholder*="Full Name" i]',
+        'input[placeholder*="John Doe" i]',
         'input[placeholder*="Name" i]',
     ], identity["full_name"], timeout=2500)
 
+    # Email
     await fill_any_frame_human(page, [
+        'input[name="email"]',
         'input[type="email"]',
         'input[autocomplete="email"]',
         'input[name*="email" i]',
         'input[placeholder*="email" i]',
+        'input[placeholder*="john.doe" i]',
     ], identity["email"], timeout=2500)
 
+    # Phone
     await fill_any_frame_human(page, [
         'input[type="tel"]',
         'input[autocomplete="tel"]',
         'input[name*="phone" i]',
+        'input[placeholder*="+1" i]',
     ], identity.get("phone", ""), timeout=1200)
 
+    # Country
     await set_country(page, identity.get("country", "US"))
-    await asyncio.sleep(0.35)
+    await asyncio.sleep(0.4)
 
+    # Address Line (exact from dump: name=addressLine)
     await fill_any_frame_human(page, [
+        'input[name="addressLine"]',
         'input[autocomplete="address-line1"]',
-        'input[name*="address" i]:not([name*="email"])',
+        'input[placeholder="Address Line"]',
+        'input[placeholder*="Address Line" i]',
         'input[placeholder*="Address" i]',
-        'input[placeholder*="Street" i]',
-    ], identity["street"], timeout=2500)
-
-    await close_overlays(page)
-
-    await fill_any_frame_human(page, [
-        'input[autocomplete="address-level2"]',
-        'input[name*="city" i]',
-        'input[placeholder*="City" i]',
-    ], identity["city"], timeout=1800)
-
-    await fill_any_frame_human(page, [
-        'input[autocomplete="address-level1"]',
-        'select[name*="state" i]',
-        'input[name*="state" i]',
-        'input[placeholder*="State" i]',
-    ], identity["state"], timeout=1800)
-
-    await fill_any_frame_human(page, [
-        'input[autocomplete="postal-code"]',
-        'input[name*="zip" i]',
-        'input[name*="postal" i]',
-        'input[placeholder*="zip" i]',
-        'input[placeholder*="postal" i]',
-    ], identity["postal"], timeout=2000)
+        'input[name*="address" i]:not([name*="email"])',
+    ], identity["street"], timeout=3000)
 
     await close_overlays(page)
     await asyncio.sleep(0.3)
+
+    # City
+    await fill_any_frame_human(page, [
+        'input[name="city"]',
+        'input[autocomplete="address-level2"]',
+        'input[placeholder="City"]',
+        'input[placeholder*="City" i]',
+        'input[name*="city" i]',
+    ], identity["city"], timeout=2000)
+
+    # State
+    await fill_any_frame_human(page, [
+        'input[name="state"]',
+        'input[autocomplete="address-level1"]',
+        'input[placeholder="State"]',
+        'input[placeholder*="State" i]',
+        'select[name*="state" i]',
+        'input[name*="state" i]',
+    ], identity["state"], timeout=2000)
+
+    # Zip
+    await fill_any_frame_human(page, [
+        'input[name="zipCode"]',
+        'input[autocomplete="postal-code"]',
+        'input[placeholder="Zip Code"]',
+        'input[placeholder*="Zip" i]',
+        'input[placeholder*="postal" i]',
+        'input[name*="zip" i]',
+        'input[name*="postal" i]',
+    ], identity["postal"], timeout=2000)
+
+    await close_overlays(page)
+    await asyncio.sleep(0.5)
+
+    # Safety re-fill if address still empty
+    try:
+        addr = page.locator('input[name="addressLine"], input[placeholder="Address Line"]').first
+        if await addr.is_visible(timeout=800):
+            val = await addr.input_value()
+            if not val or len(val.strip()) < 5:
+                await human_type(addr, identity["street"])
+                log.info("Re-filled Address Line")
+                await close_overlays(page)
+    except Exception:
+        pass
 
 # ────────────────────────────────────────────────
 # CARD METHOD + FIELDS (FINAL HARDENED)
@@ -738,35 +772,69 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
 
             log.info("Card details filled successfully")
 
-            # Submit
+            # Submit — multi-method aggressive
             log.info("Submitting Payment...")
             original_url = page.url
             submit_sels = [
-                'button:has-text("Pay now")',
                 'button:has-text("Pay Now")',
+                'button:has-text("Pay now")',
+                'button:has-text("Pay Now →")',
                 'button:has-text("Pay")',
-                'button[type="submit"]:visible',
+                'button[type="submit"]',
                 'button:has-text("Complete")',
             ]
-            submit_loc = await find_first_visible(page, submit_sels, 2000)
+            submit_loc = await find_first_visible(page, submit_sels, 2500)
             if not submit_loc:
-                _, submit_loc = await find_first_visible_any_frame(page, submit_sels, 1500)
+                _, submit_loc = await find_first_visible_any_frame(page, submit_sels, 2000)
 
+            clicked = False
             if submit_loc:
+                # Method 1: expect navigation
                 try:
-                    # Click and wait for possible navigation
-                    async with page.expect_navigation(timeout=15000, wait_until="domcontentloaded"):
+                    async with page.expect_navigation(timeout=10000, wait_until="domcontentloaded"):
                         await submit_loc.click(force=True)
-                    log.info("Pay button clicked + navigation detected")
+                    log.info("Pay clicked + navigation")
+                    clicked = True
                 except Exception:
+                    pass
+
+                # Method 2: force click
+                if not clicked:
                     try:
-                        await submit_loc.click(force=True)
-                        log.info("Pay button clicked (no navigation)")
+                        await submit_loc.scroll_into_view_if_needed()
+                        await asyncio.sleep(0.3)
+                        await submit_loc.click(force=True, timeout=5000)
+                        log.info("Pay force-clicked")
+                        clicked = True
                     except Exception:
-                        await submit_loc.click()
-                        log.info("Pay button clicked (fallback)")
-            else:
-                log.warning("No Pay button found")
+                        pass
+
+                # Method 3: JavaScript click
+                if not clicked:
+                    try:
+                        await submit_loc.evaluate("el => el.click()")
+                        log.info("Pay JS-clicked")
+                        clicked = True
+                    except Exception:
+                        pass
+
+                # Method 4: dispatch event
+                if not clicked:
+                    try:
+                        await submit_loc.dispatch_event("click")
+                        log.info("Pay dispatch_event")
+                        clicked = True
+                    except Exception:
+                        pass
+
+            if not clicked:
+                try:
+                    await page.keyboard.press("Enter")
+                    log.info("Pressed Enter as last resort")
+                except Exception:
+                    log.warning("All submit methods failed")
+
+            await asyncio.sleep(3.5)
 
             # ── Strong Result Detection ──
             log.info("Waiting for payment result...")
