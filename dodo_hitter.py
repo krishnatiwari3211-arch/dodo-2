@@ -449,25 +449,34 @@ async def ensure_card_method_selected(page: Page) -> bool:
     return False
 
 async def dump_visible_inputs(page: Page):
-    """Debug helper – log all visible inputs when card field is missing"""
-    log.info("=== DEBUG: Visible inputs dump ===")
+    """Debug helper – log all visible inputs + iframes when card field is missing"""
+    log.info("=== DEBUG: Visible inputs + frames dump ===")
     try:
+        log.info(f"Total frames: {len(page.frames)}")
         for idx, frame in enumerate(page.frames):
-            inputs = frame.locator("input")
-            count = await inputs.count()
-            for i in range(min(count, 25)):
-                inp = inputs.nth(i)
-                try:
-                    if not await inp.is_visible(timeout=150):
+            try:
+                url = frame.url
+                name = frame.name
+                log.info(f"  Frame[{idx}] name='{name}' url='{url[:80]}'")
+            except Exception:
+                log.info(f"  Frame[{idx}] (could not read url/name)")
+            try:
+                inputs = frame.locator("input")
+                count = await inputs.count()
+                for i in range(min(count, 20)):
+                    inp = inputs.nth(i)
+                    try:
+                        vis = await inp.is_visible(timeout=120)
+                        ph = await inp.get_attribute("placeholder") or ""
+                        nm = await inp.get_attribute("name") or ""
+                        ac = await inp.get_attribute("autocomplete") or ""
+                        tp = await inp.get_attribute("type") or ""
+                        ml = await inp.get_attribute("maxlength") or ""
+                        log.info(f"    input[{i}] visible={vis} type={tp} name={nm} placeholder={ph} autocomplete={ac} maxlength={ml}")
+                    except Exception:
                         continue
-                    ph = await inp.get_attribute("placeholder") or ""
-                    nm = await inp.get_attribute("name") or ""
-                    ac = await inp.get_attribute("autocomplete") or ""
-                    tp = await inp.get_attribute("type") or ""
-                    ml = await inp.get_attribute("maxlength") or ""
-                    log.info(f"  frame[{idx}] input: type={tp} | name={nm} | placeholder={ph} | autocomplete={ac} | maxlength={ml}")
-                except Exception:
-                    continue
+            except Exception:
+                continue
     except Exception as e:
         log.warning(f"Dump failed: {e}")
     log.info("=== END DUMP ===")
@@ -513,15 +522,22 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
             log.info(f"Card number filled on attempt {attempt}")
             break
 
-        # Deep scan every frame
+        # Deep scan every frame + Stripe-style iframes
         try:
             for frame in page.frames:
+                # Prefer frames that look like Stripe / Elements
+                fname = (frame.name or "").lower()
+                furl = (frame.url or "").lower()
+                is_stripe_like = any(x in fname or x in furl for x in ["stripe", "element", "card", "secure", "payment"])
+
                 inputs = frame.locator("input")
                 count = await inputs.count()
                 for i in range(min(count, 30)):
                     inp = inputs.nth(i)
                     try:
-                        if not await inp.is_visible(timeout=180):
+                        # For Stripe frames we try even if not "visible" sometimes
+                        vis = await inp.is_visible(timeout=150)
+                        if not vis and not is_stripe_like:
                             continue
                         ph = (await inp.get_attribute("placeholder") or "").lower()
                         nm = (await inp.get_attribute("name") or "").lower()
@@ -534,11 +550,12 @@ async def fill_card_fields(page: Page, card: str, month: str, year: str, cvv: st
                             "card" in nm or "number" in nm or
                             "cc-number" in ac or
                             ml in ("16", "19", "23") or
-                            (tp in ("tel", "text", "number") and ml in ("16", "19"))
+                            (tp in ("tel", "text", "number") and ml in ("16", "19")) or
+                            is_stripe_like
                         )
                         if is_card:
                             await human_type(inp, card)
-                            log.info(f"Card filled via deep scan (attempt {attempt})")
+                            log.info(f"Card filled via deep scan (attempt {attempt}) frame={fname or furl[:40]}")
                             card_ok = True
                             break
                     except Exception:
@@ -670,20 +687,33 @@ async def hit_checkout(data: Dict[str, str]) -> Dict[str, Any]:
                         continue
 
                 if clicked:
-                    await asyncio.sleep(3.8)
-                    try:
-                        await page.wait_for_selector(
-                            'text="Card", text="Pay now", input[autocomplete="cc-number"], button:has-text("Card")',
-                            timeout=9000
-                        )
-                    except Exception:
-                        pass
-                    await asyncio.sleep(1.2)
+                    log.info("Waiting for payment step to fully load...")
+                    await asyncio.sleep(2.0)
+                    found = False
+                    for wait_sel in [
+                        'text="Card"',
+                        'text="Cash App"',
+                        'text="Pay now"',
+                        'text="Card information"',
+                        'button:has-text("Card")',
+                        'input[autocomplete="cc-number"]',
+                    ]:
+                        try:
+                            await page.wait_for_selector(wait_sel, timeout=5000)
+                            log.info(f"Payment step ready → found: {wait_sel}")
+                            found = True
+                            break
+                        except Exception:
+                            continue
+                    if not found:
+                        log.warning("Payment step indicators not found, continuing anyway...")
+                    await asyncio.sleep(2.5)
 
             # Fill card
             card_filled = await fill_card_fields(page, card, month, year, cvv)
             if not card_filled:
                 result["error"] = "Card field not found after all retries"
+                # Force screenshot + dump already done inside fill_card_fields
                 try:
                     result["screenshot_b64"] = base64.b64encode(await page.screenshot(full_page=True)).decode()
                 except Exception:
